@@ -430,6 +430,7 @@ bool idl0_session_stop(void)
     /* Session file is closed — safe to write the drain summary to the diag log
      * now without contending with session SD writes (§1). */
     idl0_imu_diag_flush();
+    idl0_writer_diag_flush();   /* slow SD ops, to match against IMU stalls */
 
     /* Session diag summary (T05/T08/T21) — stop path, not the logging path,
      * so an ESP_LOGI here is fine. Surfaces the four writer-drop / append-

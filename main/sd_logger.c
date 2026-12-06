@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "driver/sdspi_host.h"
 #include "sdmmc_cmd.h"
@@ -92,6 +93,12 @@ static void sd_refresh_capacity_mb(void)
  * the A7 fault flag and the 1 Hz status timer stops the session and reports
  * `SD: ERROR` (§10.2). Logged here — this is a fault event, not a per-sample
  * path. */
+/* Stage times of the last append/flush (see idl0_sd_last_op_timing()).
+ * Writer task only. */
+static idl0_sd_op_timing_t s_op_timing;
+
+idl0_sd_op_timing_t idl0_sd_last_op_timing(void) { return s_op_timing; }
+
 static bool file_lock(const char *op)
 {
     if (xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(IDL0_SD_MUTEX_TIMEOUT_MS)) == pdTRUE) {
@@ -230,12 +237,16 @@ bool idl0_sd_open_session(int64_t boot_ms)
 bool idl0_sd_append(const uint8_t *buf, size_t len)
 {
     bool ok = false;
+    s_op_timing = (idl0_sd_op_timing_t){0};
+    const int64_t t0 = esp_timer_get_time();
     /* s_file is tested only under the lock (2026-10-16). Tested before it,
      * an append that then waited on the lock behind idl0_sd_close_session()
      * wrote through the NULL it left (Load access fault right after a
      * session stop), and one that ran during the first-fix rename's brief
      * close/reopen dropped its record instead of waiting for the reopen. */
     if (file_lock("append")) {
+        const int64_t t_locked = esp_timer_get_time();
+        s_op_timing.lock_us = (uint32_t)(t_locked - t0);
         if (s_file == NULL) {
             xSemaphoreGive(s_file_mutex);
             return false;
@@ -245,6 +256,7 @@ bool idl0_sd_append(const uint8_t *buf, size_t len)
          * task flushes on a ~1 Hz cadence (idl0_sd_flush) for durability. This
          * is what unblocks the shared SPI bus for the IMU drain. */
         size_t written = fwrite(buf, 1, len, s_file);
+        s_op_timing.write_us = (uint32_t)(esp_timer_get_time() - t_locked);
         if (written == len) {
             ok = true;
         } else {
@@ -263,7 +275,11 @@ bool idl0_sd_flush(void)
         return false;
     }
     bool ok = false;
+    s_op_timing = (idl0_sd_op_timing_t){0};
+    const int64_t t0 = esp_timer_get_time();
     if (file_lock("flush")) {
+        const int64_t t_locked = esp_timer_get_time();
+        s_op_timing.lock_us = (uint32_t)(t_locked - t0);
         /* Two-step durability commit under the file mutex:
          *   fflush — push the 16 KB stdio buffer through to FATFS (writes the
          *            pending data clusters to the card).
@@ -283,10 +299,13 @@ bool idl0_sd_flush(void)
          * only shared resource is the SPI2 bus (IMU0 + SD), serialized one
          * ~512 B transaction at a time. fsync adds ~2 metadata sectors on top of
          * the cluster write fflush already does each second. */
-        if (s_file != NULL && fflush(s_file) == 0 && fsync(fileno(s_file)) == 0) {
-            ok = true;
-        } else if (s_file != NULL) {
-            s_state = IDL0_SD_ERROR;
+        if (s_file != NULL) {
+            const bool flushed = fflush(s_file) == 0;
+            const int64_t t_flushed = esp_timer_get_time();
+            s_op_timing.write_us = (uint32_t)(t_flushed - t_locked);
+            ok = flushed && fsync(fileno(s_file)) == 0;
+            s_op_timing.sync_us = (uint32_t)(esp_timer_get_time() - t_flushed);
+            if (!ok) s_state = IDL0_SD_ERROR;
         }
         xSemaphoreGive(s_file_mutex);
     }
@@ -294,7 +313,9 @@ bool idl0_sd_flush(void)
         /* Cache refresh piggybacked on the fsync above — the FAT is already
          * being touched here, so this is the ~1 Hz cadence the capacity
          * cache rides during a session, not an extra SPI-bus hit (§ above). */
+        const int64_t t_free = esp_timer_get_time();
         sd_refresh_capacity_mb();
+        s_op_timing.free_us = (uint32_t)(esp_timer_get_time() - t_free);
     }
     return ok;
 }

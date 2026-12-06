@@ -113,3 +113,13 @@ CONFIG_I2C_ISR_IRAM_SAFE=y
 # GPS until one USB flash. Harmless meanwhile (the app moves GPIO16 to
 # UART1 before configuring the module).
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Per-task CPU time, so the IMU stall log (imu_task.c, 2026-12-05 FIFO-
+# overrun hunt) can name the task that held the CPU while a poll pass ran
+# long. Costs one uxTaskGetSystemState() per ~50 ms poll pass during a
+# session (tens of us) and a few bytes per task. The run-time clock is
+# esp_timer (IDF default once stats are on), so counts are microseconds.
+# Diagnostics only: no wire, BLE or file effect. Drop both once the stall
+# cause is fixed; imu_task.c compiles the attribution out without them.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

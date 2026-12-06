@@ -45,6 +45,15 @@
                                       * samples, so 8 at most in a full burst */
 #define IMU_EVENT_MIN_GAP_US   1000000  /* LOGGER_EVENT rate limit, per code
                                          * and source (F12) */
+#define IMU_STALL_PERIOD_US    100000   /* a poll pass this long, us, is logged
+                                         * as a stall: twice the ~50 ms normal
+                                         * pass (20 ms sleep + ~30 ms of pod
+                                         * bursts at 480 Hz with high-g), about
+                                         * half the ~180 ms the rides show the
+                                         * FIFOs overflowing in (2026-12-05) */
+#define IMU_STALL_LOG_MAX      32       /* stalls kept per session; the rest
+                                         * are only counted */
+#define IMU_TASK_SNAP_MAX      32       /* tasks in one run-time snapshot */
 
 static const char *TAG = "imu_task";
 
@@ -135,6 +144,56 @@ static uint32_t s_m_pairs[IDL0_IMU_COUNT];
 static uint32_t s_m_overruns[IDL0_IMU_COUNT];
 static uint32_t s_m_cycle_max_us;                  /* slowest full poll cycle */
 static uint32_t s_m_writer_drops;
+
+/* Stall log (2026-12-05, FIFO-overrun hunt). Every poll pass is timed by
+ * stage; a pass longer than IMU_STALL_PERIOD_US records which stage held
+ * it and, when the FreeRTOS run-time stats are built in, the two tasks that
+ * used the most CPU meanwhile. A stall in "sleep" means this task was ready
+ * but not running (another task had the CPU); a stall inside a bus read with
+ * little CPU used elsewhere means the read itself waited (bus lock, card
+ * busy, I2C). RAM only during the session; idl0_imu_diag_flush() writes it to
+ * idl0_debug.log after the session file closes. at_us is esp_timer, the
+ * clock of IMU_BLOCK read_us, so a stall lines up with the file's blocks. */
+enum {
+    STG_SLEEP,               /* end of the last pass to the start of this one */
+    STG_EVENTS,              /* idl1_imu_flush_events() */
+    STG_IMU0,                /* per IMU: pre, chip-timestamp read, FIFO read,
+                              * pack + submit; IMU i's stages at STG_IMU0 + 4i */
+    STG_COUNT = STG_IMU0 + 4 * IDL0_IMU_COUNT,
+};
+static const char *const s_stage_name[STG_COUNT] = {
+    "sleep", "events",
+    "IMU0 pre", "IMU0 ts read", "IMU0 fifo read", "IMU0 submit",
+    "IMU1 pre", "IMU1 ts read", "IMU1 fifo read", "IMU1 submit",
+    "IMU2 pre", "IMU2 ts read", "IMU2 fifo read", "IMU2 submit",
+};
+_Static_assert(IDL0_IMU_COUNT == 3, "s_stage_name lists three IMUs");
+static uint32_t s_stage_us[STG_COUNT];   /* the pass in progress, us */
+
+/* Stamps drain_one() leaves for the pass timing; 0 = not reached. */
+static int64_t s_mark_stamp_us, s_mark_ts_us, s_mark_read_us;
+
+typedef struct {
+    int64_t  at_us;            /* esp_timer when the slow pass ended */
+    uint32_t period_us;        /* the pass, start to start */
+    uint8_t  stage;            /* STG_* that took longest */
+    uint32_t stage_us;
+    char     cpu_task[2][configMAX_TASK_NAME_LEN];  /* "" = not measured */
+    uint32_t cpu_us[2];        /* run time of those tasks in the pass, us */
+} imu_stall_t;
+static imu_stall_t s_stalls[IMU_STALL_LOG_MAX];
+static uint32_t    s_stall_count;  /* all stalls this session, logged or not */
+
+#if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+#define IMU_STALL_CPU 1
+/* Two run-time snapshots, the previous pass start and this one. Static:
+ * 2 x 32 TaskStatus_t is ~2.5 KB. Only this task touches them. */
+static TaskStatus_t s_snap[2][IMU_TASK_SNAP_MAX];
+static UBaseType_t  s_snap_n[2];
+static uint8_t      s_snap_cur;
+#else
+#define IMU_STALL_CPU 0
+#endif
 
 /* Drain scratch — static, shared, single-IMU-at-a-time (the round-robin is
  * serial, so there's no reentrancy); static keeps them off the task stack.
@@ -264,8 +323,10 @@ static void drain_one(uint8_t imu_index)
      * straight after, so the two describe one instant to within one
      * register read. */
     const int64_t t_read_us = esp_timer_get_time();
+    s_mark_stamp_us = t_read_us;
     uint32_t chip_ts = 0;
     (void)imu_read_chip_ts(imu_index, &chip_ts);
+    s_mark_ts_us = esp_timer_get_time();
 
     const bool hg_on = s_hg[imu_index].enabled;
     idl1_imu_drain_extra_t extra = {
@@ -279,6 +340,7 @@ static void drain_one(uint8_t imu_index)
         : idl0_imu_drain(imu_index, s_pairs, IMU_DRAIN_MAX_PAIRS, &extra);
 
     const int64_t t_after_read = esp_timer_get_time();
+    s_mark_read_us = t_after_read;
 
     uint8_t flags = 0;
     if (imu_check_overrun(imu_index)) {
@@ -391,6 +453,8 @@ void idl0_imu_diag_reset(void)
     memset(s_evt_pending,     0, sizeof(s_evt_pending));
     s_m_cycle_max_us = 0;
     s_m_writer_drops = 0;
+    memset(s_stalls, 0, sizeof(s_stalls));
+    s_stall_count = 0;
     /* Discard pair-builder diagnostics accumulated between sessions so the
      * session-end line reflects only this session. */
     for (uint8_t i = 0; i < IDL0_IMU_COUNT; i++) {
@@ -423,6 +487,21 @@ void idl0_imu_diag_flush(void)
                         (unsigned long)s_m_cycle_max_us,
                         (unsigned long)s_m_writer_drops,
                         IMU_POLL_MS, IMU_DRAIN_MAX_PAIRS);
+
+    /* Stall log: one line per stall kept, then the total. */
+    const uint32_t kept = s_stall_count < IMU_STALL_LOG_MAX ? s_stall_count : IMU_STALL_LOG_MAX;
+    for (uint32_t k = 0; k < kept; k++) {
+        const imu_stall_t *s = &s_stalls[k];
+        idl0_diag_log_event(
+            "IMU stall at_ms=%lld period_ms=%lu slow=\"%s\" %lu ms cpu=%s %lu ms, %s %lu ms",
+            (long long)(s->at_us / 1000), (unsigned long)(s->period_us / 1000),
+            s_stage_name[s->stage], (unsigned long)(s->stage_us / 1000),
+            s->cpu_task[0][0] ? s->cpu_task[0] : "-", (unsigned long)(s->cpu_us[0] / 1000),
+            s->cpu_task[1][0] ? s->cpu_task[1] : "-", (unsigned long)(s->cpu_us[1] / 1000));
+    }
+    idl0_diag_log_event("IMU stalls=%lu over %d ms (%lu listed, cpu attribution %s)",
+                        (unsigned long)s_stall_count, IMU_STALL_PERIOD_US / 1000,
+                        (unsigned long)kept, IMU_STALL_CPU ? "on" : "off");
 }
 
 /* T32: whole-device IMU aggregate — see imu_task.h doc and imu_driver.c's
@@ -587,6 +666,88 @@ static void emit_diag_log(int64_t now_us)
     s_diag_last_log_us = now_us;
 }
 
+/* drain_one() with its time split into the stall log's four stages. */
+static void drain_timed(uint8_t i)
+{
+    s_mark_stamp_us = s_mark_ts_us = s_mark_read_us = 0;
+    const int64_t t0 = esp_timer_get_time();
+    drain_one(i);
+    const int64_t t_end = esp_timer_get_time();
+    uint32_t *stg = &s_stage_us[STG_IMU0 + 4 * i];
+    if (s_mark_stamp_us == 0) {           /* skipped or lost: no bus read */
+        stg[0] = (uint32_t)(t_end - t0);
+        return;
+    }
+    stg[0] = (uint32_t)(s_mark_stamp_us - t0);
+    stg[1] = (uint32_t)(s_mark_ts_us - s_mark_stamp_us);
+    stg[2] = (uint32_t)(s_mark_read_us - s_mark_ts_us);
+    stg[3] = (uint32_t)(t_end - s_mark_read_us);
+}
+
+#if IMU_STALL_CPU
+/* Fill the two busiest other tasks between the last snapshot and the one
+ * taken now. ISR time is charged to whichever task it interrupted. */
+static void stall_cpu(imu_stall_t *s, const TaskStatus_t *was, UBaseType_t n_was,
+                      const TaskStatus_t *now, UBaseType_t n_now)
+{
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    for (UBaseType_t k = 0; k < n_now; k++) {
+        if (now[k].xHandle == self) continue;
+        configRUN_TIME_COUNTER_TYPE before = 0;   /* a task new since then: all of it */
+        for (UBaseType_t j = 0; j < n_was; j++) {
+            if (was[j].xHandle == now[k].xHandle) { before = was[j].ulRunTimeCounter; break; }
+        }
+        /* Unsigned difference: right across one counter wrap. */
+        const uint32_t used = (uint32_t)(configRUN_TIME_COUNTER_TYPE)(now[k].ulRunTimeCounter - before);
+        for (int r = 0; r < 2; r++) {
+            if (used > s->cpu_us[r]) {
+                if (r == 0) {
+                    s->cpu_us[1] = s->cpu_us[0];
+                    memcpy(s->cpu_task[1], s->cpu_task[0], sizeof(s->cpu_task[1]));
+                }
+                s->cpu_us[r] = used;
+                strlcpy(s->cpu_task[r], now[k].pcTaskName, sizeof(s->cpu_task[r]));
+                break;
+            }
+        }
+    }
+}
+#endif
+
+/* Called at the start of each pass while a session runs, with the last
+ * pass's stages complete. Records it if it was a stall, then clears the
+ * stages for the pass about to run. */
+static void stall_check(int64_t cycle_start_us, uint32_t period_us)
+{
+#if IMU_STALL_CPU
+    /* Snapshot every pass, so a stall's CPU use is the difference across
+     * exactly that pass. Tens of microseconds for ~20 tasks. */
+    const uint8_t was = s_snap_cur, now = (uint8_t)(s_snap_cur ^ 1u);
+    s_snap_n[now] = uxTaskGetSystemState(s_snap[now], IMU_TASK_SNAP_MAX, NULL);
+    s_snap_cur = now;
+#endif
+    if (period_us >= IMU_STALL_PERIOD_US) {
+        if (s_stall_count < IMU_STALL_LOG_MAX) {
+            imu_stall_t *s = &s_stalls[s_stall_count];
+            memset(s, 0, sizeof(*s));
+            s->at_us = cycle_start_us;
+            s->period_us = period_us;
+            for (uint8_t g = 0; g < STG_COUNT; g++) {
+                if (s_stage_us[g] > s->stage_us) { s->stage_us = s_stage_us[g]; s->stage = g; }
+            }
+#if IMU_STALL_CPU
+            /* 0 from uxTaskGetSystemState means the array was too small:
+             * no attribution rather than a wrong one. */
+            if (s_snap_n[was] != 0 && s_snap_n[now] != 0) {
+                stall_cpu(s, s_snap[was], s_snap_n[was], s_snap[now], s_snap_n[now]);
+            }
+#endif
+        }
+        s_stall_count++;
+    }
+    memset(s_stage_us, 0, sizeof(s_stage_us));
+}
+
 static void imu_task_fn(void *arg)
 {
     (void)arg;
@@ -597,6 +758,7 @@ static void imu_task_fn(void *arg)
     bool prev_running = false;   /* session state at the previous cycle */
 
     for (;;) {
+        const int64_t sleep_from_us = esp_timer_get_time();
         vTaskDelay(pdMS_TO_TICKS(IMU_POLL_MS));
 
         /* §10.4 — while the SoftAP is up the WiFi/logging mutex guarantees no
@@ -628,20 +790,30 @@ static void imu_task_fn(void *arg)
         prev_running = running;
 
         const int64_t cycle_start_us = esp_timer_get_time();
+        /* Track the slowest full poll cycle (vTaskDelay + the three drains) for
+         * the session diag summary — this is the FIFO's unattended window —
+         * and name the stage of any stall (stall_check). The period ending
+         * here is the last pass, whose stages s_stage_us holds. */
+        s_stage_us[STG_SLEEP] = (uint32_t)(cycle_start_us - sleep_from_us);
+        if (prev_cycle_us != 0 && running) {
+            const uint32_t cyc = (uint32_t)(cycle_start_us - prev_cycle_us);
+            if (cyc > s_m_cycle_max_us) s_m_cycle_max_us = cyc;
+            stall_check(cycle_start_us, cyc);
+        } else {
+            memset(s_stage_us, 0, sizeof(s_stage_us));
+        }
+        prev_cycle_us = cycle_start_us;
+
         for (uint8_t i = 0; i < IDL0_IMU_COUNT; i++) {
-            drain_one(i);
+            drain_timed(i);
         }
         /* Rate-limited LOGGER_EVENTs that have waited out their gap, or a
          * writer that was full last time (F12). */
-        if (running) idl1_imu_flush_events(false);
-
-        /* Track the slowest full poll cycle (vTaskDelay + the three drains) for
-         * the session diag summary — this is the FIFO's unattended window. */
-        if (prev_cycle_us != 0 && idl0_session_is_running()) {
-            const uint32_t cyc = (uint32_t)(cycle_start_us - prev_cycle_us);
-            if (cyc > s_m_cycle_max_us) s_m_cycle_max_us = cyc;
+        if (running) {
+            const int64_t t_ev = esp_timer_get_time();
+            idl1_imu_flush_events(false);
+            s_stage_us[STG_EVENTS] = (uint32_t)(esp_timer_get_time() - t_ev);
         }
-        prev_cycle_us = cycle_start_us;
 
         /* T07 — this task drains three IMU FIFOs every 20 ms; skip the ~150-
          * char serial diag line while a session is running (the writer task

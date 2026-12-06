@@ -51,6 +51,11 @@ uint32_t idl0_writer_diag_append_failures(void);
  * idl0_session_start() so each session's summary starts from zero. */
 void idl0_writer_diag_reset(void);
 
+/* Write this session's slow SD operations (append or flush over 50 ms, with
+ * stage times) to idl0_debug.log. Called by the session layer at stop, after
+ * the session file closes, so it never contends with session SD writes. */
+void idl0_writer_diag_flush(void);
+
 /* T04: true once an idl0_sd_append failure has been observed while
  * idl0_sd_state() reads IDL0_SD_FULL or IDL0_SD_ERROR. Polled by the 1 Hz
  * status timer (status.c) to trigger stop-and-report (§10.2 / A7). */

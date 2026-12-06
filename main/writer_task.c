@@ -2,6 +2,8 @@
 
 #include "writer_task.h"
 
+#include <string.h>
+
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -9,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "diag_log.h"
 #include "sd_logger.h"
 
 static const char *TAG = "writer";
@@ -54,6 +57,38 @@ static bool     s_append_fail_logged;  /* true once ESP_LOGW fired for this fail
  * C6 is single-core, so a plain bool store/load can't tear. */
 static volatile bool s_sd_fault;
 
+/* Slow SD operations (2026-12-05 stall hunt): an append or flush longer
+ * than WRITER_SLOW_OP_US, with its stage times, so a stalled IMU pass in
+ * idl0_debug.log can be matched to the SD call that ran at the same time
+ * (both stamp esp_timer). RAM only during a session; written by
+ * idl0_writer_diag_flush() after the session file closes. */
+#define WRITER_SLOW_OP_US  50000   /* us; a normal append is well under 1 ms,
+                                    * a cluster write-through a few ms */
+#define WRITER_SLOW_OP_MAX 32      /* kept per session; the rest only counted */
+typedef struct {
+    int64_t             start_us;   /* esp_timer at the call */
+    uint32_t            dur_us;
+    bool                is_flush;   /* idl0_sd_flush, else idl0_sd_append */
+    idl0_sd_op_timing_t stages;
+} writer_slow_op_t;
+static writer_slow_op_t s_slow[WRITER_SLOW_OP_MAX];
+static uint32_t         s_slow_count;   /* all slow ops this session */
+static uint32_t         s_slowest_us;   /* longest append or flush this session */
+
+static void note_op(int64_t start_us, bool is_flush)
+{
+    const uint32_t dur = (uint32_t)(esp_timer_get_time() - start_us);
+    if (dur > s_slowest_us) s_slowest_us = dur;
+    if (dur < WRITER_SLOW_OP_US) return;
+    if (s_slow_count < WRITER_SLOW_OP_MAX) {
+        s_slow[s_slow_count] = (writer_slow_op_t){
+            .start_us = start_us, .dur_us = dur, .is_flush = is_flush,
+            .stages = idl0_sd_last_op_timing(),
+        };
+    }
+    s_slow_count++;
+}
+
 static void writer_task_fn(void *arg)
 {
     (void)arg;
@@ -70,7 +105,10 @@ static void writer_task_fn(void *arg)
         size_t item_size = 0;
         void *item = xRingbufferReceive(rb, &item_size, pdMS_TO_TICKS(100));
         if (item != NULL) {
-            if (idl0_sd_append((const uint8_t *)item, item_size)) {
+            const int64_t t_append = esp_timer_get_time();
+            const bool appended = idl0_sd_append((const uint8_t *)item, item_size);
+            note_op(t_append, false);
+            if (appended) {
                 s_append_fail_logged = false;
             } else {
                 s_append_fail_count++;
@@ -109,7 +147,7 @@ static void writer_task_fn(void *arg)
          * no session file is open. */
         const int64_t now_us = esp_timer_get_time();
         if (now_us - last_flush_us >= WRITER_FLUSH_PERIOD_US) {
-            idl0_sd_flush();
+            if (idl0_sd_flush()) note_op(now_us, true);   /* false: no file open */
             last_flush_us = now_us;
         }
     }
@@ -217,6 +255,26 @@ void idl0_writer_diag_reset(void)
 {
     s_append_fail_count  = 0;
     s_append_fail_logged = false;
+    memset(s_slow, 0, sizeof(s_slow));
+    s_slow_count = 0;
+    s_slowest_us = 0;
+}
+
+void idl0_writer_diag_flush(void)
+{
+    const uint32_t kept = s_slow_count < WRITER_SLOW_OP_MAX ? s_slow_count : WRITER_SLOW_OP_MAX;
+    for (uint32_t k = 0; k < kept; k++) {
+        const writer_slow_op_t *o = &s_slow[k];
+        idl0_diag_log_event(
+            "SD slow %s at_ms=%lld %lu ms: lock %lu write %lu sync %lu free %lu ms",
+            o->is_flush ? "flush" : "append", (long long)(o->start_us / 1000),
+            (unsigned long)(o->dur_us / 1000),
+            (unsigned long)(o->stages.lock_us / 1000), (unsigned long)(o->stages.write_us / 1000),
+            (unsigned long)(o->stages.sync_us / 1000), (unsigned long)(o->stages.free_us / 1000));
+    }
+    idl0_diag_log_event("SD slow ops=%lu over %d ms (%lu listed), slowest %lu ms",
+                        (unsigned long)s_slow_count, WRITER_SLOW_OP_US / 1000,
+                        (unsigned long)kept, (unsigned long)(s_slowest_us / 1000));
 }
 
 bool idl0_writer_sd_fault(void)

@@ -48,6 +48,20 @@ bool idl0_sd_append(const uint8_t *buf, size_t len);
  * No-op (false) if no session file is open. */
 bool idl0_sd_flush(void);
 
+/* Stage times of the last idl0_sd_append() or idl0_sd_flush(), us, for the
+ * writer's slow-operation log (2026-12-05 stall hunt). Both run only on the
+ * writer task, which is the only reader. Stages an operation lacks are 0:
+ * append has lock + write (fwrite, which writes a cluster through to the
+ * card when the 16 KB buffer fills); flush has lock + write (fflush) +
+ * sync (fsync) + free (the capacity-cache query). */
+typedef struct {
+    uint32_t lock_us;
+    uint32_t write_us;
+    uint32_t sync_us;
+    uint32_t free_us;
+} idl0_sd_op_timing_t;
+idl0_sd_op_timing_t idl0_sd_last_op_timing(void);
+
 /* Rename the currently open file to /sessions/YYYY-MM-DD_HH-MM-SS.idl0
  * using the supplied UTC seconds-since-epoch. */
 bool idl0_sd_rename_with_timestamp(int64_t utc_seconds);
